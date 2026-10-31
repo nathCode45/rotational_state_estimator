@@ -17,3 +17,16 @@ dependencies.lock
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Dumps downloaded by tools/rse_dump.py
+data/
+
+# Local credentials
+hotspot_login.txt
+
+# Analysis lab (lab/)
+.venv/
+__pycache__/
+*.egg-info/
+.ipynb_checkpoints/
+.pytest_cache/

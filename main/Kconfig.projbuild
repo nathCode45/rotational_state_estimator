@@ -1,0 +1,53 @@
+menu "Wireless Link"
+
+    config LINK_WIFI_SSID
+        string "Wi-Fi SSID"
+        default "myssid"
+        help
+            SSID of the 2.4 GHz network to join (the ESP32-C6 has no 5 GHz radio).
+
+    config LINK_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default "mypassword"
+        help
+            WPA2/WPA3 personal password. Leave empty for an open network.
+
+    config LINK_UDP_PORT
+        int "UDP discovery port"
+        range 1024 65535
+        default 5005
+        help
+            Port the device broadcasts its "hello" heartbeat to, so the laptop can find its IP.
+
+    config LINK_TCP_PORT
+        int "TCP dump port"
+        range 1024 65535
+        default 5006
+        help
+            Port the device listens on for STATUS / DUMP / ACK commands.
+
+endmenu
+
+menu "ADC Ring"
+
+    config ADC_RING_SAMPLE_HZ
+        int "Sample rate (Hz)"
+        range 611 83333
+        default 5000
+
+    config ADC_RING_SAMPLES
+        int "Ring buffer capacity (samples, 2 bytes each)"
+        range 1000 200000
+        default 100000
+        help
+            Halved automatically at boot until it fits in free RAM.
+
+    config ADC_RING_TEST_GPIO
+        int "Test signal GPIO (-1 = off)"
+        range -1 30
+        default -1
+        help
+            Outputs a 10 Hz square wave on this pin. Jumper it to GPIO2 to verify that
+            dumps contain gap-free data. Do not use GPIO2 itself.
+
+endmenu

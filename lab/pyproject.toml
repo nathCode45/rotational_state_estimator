@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rse-lab"
+version = "0.1.0"
+description = "Interactive viewer for rotational state estimator captures"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=2.0",
+    "scipy>=1.13",
+    "pandas>=2.2",
+    "jupyterlab>=4.2",
+    "ipywidgets>=8.1",
+    "plotly>=6.0,<8",
+    "anywidget>=0.9",
+]
+
+[tool.setuptools]
+packages = ["rse_lab"]
