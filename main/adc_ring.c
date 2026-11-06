@@ -132,7 +132,7 @@ static void adc_reader_task(void *arg)
     while (1) {
         uint32_t len = 0;
         esp_err_t err = adc_continuous_read(s_adc, raw, sizeof(raw), &len, ADC_MAX_DELAY);
-        int64_t t_us = esp_timer_get_time();
+        int64_t t_us = esp_timer_get_time(); // hardware timer, records when a frame reaches code (not when samples taken)
         if (err != ESP_OK || len == 0) {
             // Never busy-loop on errors: yield so lower-priority tasks keep running.
             ESP_LOGW(TAG, "adc_continuous_read failed: %s", esp_err_to_name(err));

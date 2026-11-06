@@ -125,9 +125,7 @@ class Explorer:
 
         files = list_captures(self.data_dir)
         self._known = files[0].name if files else None
-        self._busy = True  # setting options selects the first entry, which must not trigger a load
-        self.w_file.options = [f.stem for f in files]
-        self._busy = False
+        self._fill_files(files)
         try:
             self._load(load(which, self.data_dir))
         except FileNotFoundError as exc:
@@ -171,7 +169,7 @@ class Explorer:
     def _build_widgets(self):
         label = dict(description_width="initial")
 
-        self.w_file = w.Dropdown(description="Capture", layout=w.Layout(width="330px"), style=label)
+        self.w_file = w.Dropdown(description="Capture", layout=w.Layout(width="500px"), style=label)
         self.w_follow = w.ToggleButton(description="Follow new dumps", icon="refresh", layout=w.Layout(width="170px"),
                                        tooltip="Load each new dump as soon as rse_dump saves it")
         self.w_note = w.Text(placeholder="Note for this capture", continuous_update=False,
@@ -252,6 +250,15 @@ class Explorer:
         return b
 
     # ---- loading ----------------------------------------------------------------------------
+    def _fill_files(self, files):
+        """List each dump as "name - note" and keep the current capture selected."""
+        notes = get_notes(self.data_dir)
+        self._busy = True  # setting options selects the first entry, which must not trigger a load
+        self.w_file.options = [(f"{f.stem} - {notes[f.stem]}" if f.stem in notes else f.stem, f.stem) for f in files]
+        if self.cap is not None and self.cap.name in (f.stem for f in files):
+            self.w_file.value = self.cap.name
+        self._busy = False
+
     def _load(self, cap: Capture):
         if cap.n < MIN_SAMPLES:
             self.w_status.value = f"<b>{cap.name} has only {cap.n} samples, too few to show.</b>"
@@ -262,7 +269,7 @@ class Explorer:
         self._coarse = dsp.minmax_decimate(cap.t, cap.x, 300)
         self.tracks.clear()
         self._busy = True
-        if cap.name in self.w_file.options:
+        if cap.name in (name for _, name in self.w_file.options):
             self.w_file.value = cap.name
         self.w_note.value = get_notes(self.data_dir).get(cap.name, "")
         self._busy = False
@@ -277,6 +284,7 @@ class Explorer:
     def _on_note(self, change):
         if self.cap is not None and not self._busy:
             set_note(self.cap.name, change["new"], self.data_dir)
+            self._fill_files(list_captures(self.data_dir))
 
     def _set_follow(self, on):
         if on and self._follow_task is None:
@@ -301,11 +309,7 @@ class Explorer:
         if not files or files[0].name == self._known:
             return
         self._known = files[0].name
-        self._busy = True
-        self.w_file.options = [f.stem for f in files]
-        if self.cap is not None:
-            self.w_file.value = self.cap.name
-        self._busy = False
+        self._fill_files(files)
         self._load(load(files[0], self.data_dir))
 
     def _update_status(self):
