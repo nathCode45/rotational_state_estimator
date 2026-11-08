@@ -17,7 +17,8 @@ menu "Wireless Link"
         range 1024 65535
         default 5005
         help
-            Port the device broadcasts its "hello" heartbeat to, so the laptop can find its IP.
+            Port the device listens on for the laptop's "rse?" discovery query. It replies
+            with its IP and TCP port, and sends nothing otherwise.
 
     config LINK_TCP_PORT
         int "TCP dump port"
@@ -40,7 +41,17 @@ menu "ADC Ring"
         range 1000 200000
         default 100000
         help
-            Halved automatically at boot until it fits in free RAM.
+            Upper limit. At boot the ring is made smaller if needed to leave
+            ADC_RING_HEAP_RESERVE_KB free. The boot log and STATUS show the size it got.
+
+    config ADC_RING_HEAP_RESERVE_KB
+        int "Memory to leave free for Wi-Fi and later tasks (KB)"
+        range 32 200
+        default 80
+        help
+            The sample and results rings are sized at boot from free memory minus this.
+            Raise it if Wi-Fi fails to start or dumps fail; lower it for a longer ring.
+            Check free_heap in rse_dump.py --status to see how much is left in practice.
 
     config ADC_RING_TEST_GPIO
         int "Test signal GPIO (-1 = off)"
@@ -49,5 +60,42 @@ menu "ADC Ring"
         help
             Outputs a 10 Hz square wave on this pin. Jumper it to GPIO2 to verify that
             dumps contain gap-free data. Do not use GPIO2 itself.
+
+endmenu
+
+menu "Estimators"
+
+    config EST_ENABLE_EDGES
+        bool "Run the edge estimator"
+        default y
+        help
+            Finds each falling edge in adc_reader_task and drives the POV LED.
+
+    config EST_ENABLE_FFT
+        bool "Run the FFT estimator"
+        default y
+        help
+            Runs an FFT over the newest EST_FFT_N samples in its own task.
+
+    config EST_FFT_N
+        int "FFT window length (samples, power of two)"
+        range 256 4096
+        default 1024
+        help
+            1024 samples = 204.8 ms at 5 kHz. The window should hold at least 3 revolutions.
+            Uses about 18 bytes per sample of RAM, taken from the ring's share.
+
+    config EST_FFT_HOP_FRAMES
+        int "Run the FFT at most every N batches"
+        range 1 16
+        default 1
+        help
+            1 = after every 128-sample batch (25.6 ms). The FFT also skips an update when
+            batches are waiting, so it never falls behind.
+
+    config EST_LED_GPIO
+        int "POV LED GPIO"
+        range 0 30
+        default 15
 
 endmenu

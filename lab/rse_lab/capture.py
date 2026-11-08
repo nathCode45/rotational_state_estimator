@@ -17,6 +17,7 @@ NOTES_FILE = "notes.json"
 INVALID_RAW = 0xFFFF
 
 _HEADER = struct.Struct("<4sHHIIIIIIIqI")  # must match HEADER in tools/rse_dump.py
+_HEADER_V2 = struct.Struct("<II")          # version 2 only: n_results, fft_n
 
 
 @dataclass
@@ -84,9 +85,11 @@ def load(which="latest", data_dir=None) -> Capture:
     path = _resolve(which, data_dir)
     df = pd.read_csv(path, dtype={"t_s": np.float64, "raw": np.int32, "mv": np.float64})
     t = df["t_s"].to_numpy()
+    meta = _read_sidecar(path.with_suffix(".bin"))
     if len(t):
+        meta["t0_s"] = float(t[0])
         t = t - t[0]
-    return Capture(path.stem, t, df["raw"].to_numpy(), df["mv"].to_numpy(), _read_sidecar(path.with_suffix(".bin")))
+    return Capture(path.stem, t, df["raw"].to_numpy(), df["mv"].to_numpy(), meta)
 
 
 def _resolve(which, data_dir) -> pathlib.Path:
@@ -114,9 +117,25 @@ def _read_sidecar(path: pathlib.Path) -> dict:
         return {}
     with path.open("rb") as f:
         fields = _HEADER.unpack(f.read(_HEADER.size))
-    if fields[0] != b"RSE1" or fields[1] != 1:
+        extra = f.read(_HEADER_V2.size) if fields[1] >= 2 else b""
+    if fields[0] != b"RSE1" or fields[1] not in (1, 2):
         return {}
-    return {"sample_hz": fields[3], "overflows": fields[7], "invalid": fields[8]}
+    meta = {"sample_hz": fields[3], "first_sample": fields[4], "overflows": fields[7], "invalid": fields[8]}
+    if len(extra) == _HEADER_V2.size:
+        meta["n_results"], meta["fft_n"] = _HEADER_V2.unpack(extra)
+    return meta
+
+
+def load_results(cap: Capture, data_dir=None) -> pd.DataFrame | None:
+    """The estimators' records saved with a capture (est_<stamp>.csv), or None if it has none.
+    Times are moved onto the capture's time axis (seconds from its first sample)."""
+    folder = pathlib.Path(data_dir) if data_dir else DATA_DIR
+    path = folder / f"est_{cap.name.removeprefix('dump_')}.csv"
+    if not path.exists():
+        return None
+    df = pd.read_csv(path)
+    df["t"] = df["t_s"] - cap.meta.get("t0_s", 0.0)
+    return df
 
 
 def get_notes(data_dir=None) -> dict:

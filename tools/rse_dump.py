@@ -8,40 +8,72 @@
 The device freezes recording when asked for a dump and only clears its buffer after this
 script verifies the CRC and replies ACK. If anything fails, just re-run: you get the
 same snapshot again (for up to 60 s).
+
+Saves dump_<stamp>.bin and dump_<stamp>.csv (samples). Version 2 dumps also carry the
+estimators' records, saved as est_<stamp>.csv.
 """
 import argparse
 import csv
 import datetime
 import pathlib
+import select
 import socket
 import struct
 import sys
 import time
 import zlib
 
-HEADER = struct.Struct("<4sHHIIIIIIIqI")
+HEADER = struct.Struct("<4sHHIIIIIIIqI")   # version 1 header; version 2 adds HEADER_V2
+HEADER_V2 = struct.Struct("<II")            # n_results, fft_n
 BLOCK = struct.Struct("<Iq")
+RESULT = struct.Struct("<IBBHfff")          # est_record_t in main/est_record.h
+METHODS = {0: "edge", 1: "fft"}
 CAL_ENTRIES = 4096
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
+def local_ipv4():
+    """This machine's IPv4 addresses. Windows sends a broadcast out of one adapter only, so the
+    query is sent from each address to make sure it reaches the hotspot network."""
+    ips = {info[4][0] for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
+    return sorted(ip for ip in ips if not ip.startswith("127.")) or ["0.0.0.0"]
+
+
 def discover(udp_port, timeout):
-    """Wait for the device's UDP 'hello' broadcast and return (ip, tcp_port)."""
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    sock.bind(("0.0.0.0", udp_port))
-    sock.settimeout(timeout)
+    """Broadcast a UDP 'rse?' query until the device replies, and return (ip, tcp_port)."""
+    socks = []
+    for ip in local_ipv4():
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        try:
+            sock.bind((ip, 0))
+        except OSError:
+            sock.close()
+            continue
+        socks.append(sock)
+
+    deadline = time.monotonic() + timeout
     try:
-        while True:
-            data, addr = sock.recvfrom(256)
-            fields = dict(f.split("=", 1) for f in data.decode(errors="replace").split()[2:] if "=" in f)
-            if data.startswith(b"hello rse"):
-                return addr[0], int(fields.get("tcp", 5006))
-    except socket.timeout:
-        sys.exit(f"No device heard on UDP {udp_port} within {timeout:g} s. Check that the ESP is "
-                 "on the hotspot and Python is allowed through Windows Firewall, or pass --host.")
+        while socks and time.monotonic() < deadline:
+            for sock in socks:
+                ip = sock.getsockname()[0]
+                targets = ["255.255.255.255"] + ([ip.rsplit(".", 1)[0] + ".255"] if ip != "0.0.0.0" else [])
+                for dst in targets:
+                    try:
+                        sock.sendto(b"rse?", (dst, udp_port))
+                    except OSError:
+                        pass  # adapter without a route; the others may still reach the device
+            ready, _, _ = select.select(socks, [], [], min(0.5, max(0.0, deadline - time.monotonic())))
+            for sock in ready:
+                data, addr = sock.recvfrom(256)
+                if data.startswith(b"hello rse"):
+                    fields = dict(f.split("=", 1) for f in data.decode(errors="replace").split()[2:] if "=" in f)
+                    return addr[0], int(fields.get("tcp", 5006))
     finally:
-        sock.close()
+        for sock in socks:
+            sock.close()
+    sys.exit(f"No reply to a discovery query on UDP {udp_port} within {timeout:g} s. Check that the "
+             "ESP is on the hotspot and running firmware with reply-only discovery, or pass --host.")
 
 
 def recv_exact(sock, n):
@@ -66,6 +98,19 @@ def fit_time(blocks, first_sample, nominal_hz):
     a = my - b * mx
     worst = max(abs(y - (a + b * x)) for x, y in zip(xs, ys))
     return a, b, worst
+
+
+def write_results(path, results, first_sample, fft_n, a, b):
+    """One row per estimator record. t_s uses the same clock as the sample CSV's t_s:
+    the edge's time for edges, the middle of the window for FFTs."""
+    with path.open("w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["t_s", "method", "idx", "frac", "freq_hz", "phase_deg", "flags", "kcycles"])
+        for idx, method, flags, kcycles, frac, freq_hz, phase_deg in results:
+            pos = idx + frac if method == 0 else idx + (fft_n - 1) / 2
+            t_s = (a + b * (pos - first_sample)) / 1e6
+            w.writerow([f"{t_s:.6f}", METHODS.get(method, method), idx, f"{frac:.4f}",
+                        f"{freq_hz:.4f}", f"{phase_deg:.3f}", flags, kcycles])
 
 
 def check_square(raw):
@@ -109,9 +154,15 @@ def main():
         header = recv_exact(sock, HEADER.size)
         (magic, version, header_bytes, sample_hz, first_sample, n_samples, n_blocks,
          overflows, invalid, flags, t_us_request, payload_bytes) = HEADER.unpack(header)
-        if magic != b"RSE1" or version != 1 or header_bytes != HEADER.size:
+        sizes = {1: HEADER.size, 2: HEADER.size + HEADER_V2.size}
+        if magic != b"RSE1" or header_bytes != sizes.get(version):
             sys.exit(f"Unexpected header (magic={magic!r}, version={version}); firmware/script mismatch?")
-        expected = n_blocks * BLOCK.size + 2 * n_samples + 2 * CAL_ENTRIES
+        n_results, fft_n = 0, 0
+        if version >= 2:
+            extra = recv_exact(sock, HEADER_V2.size)
+            header += extra
+            n_results, fft_n = HEADER_V2.unpack(extra)
+        expected = n_blocks * BLOCK.size + 2 * n_samples + 2 * CAL_ENTRIES + n_results * RESULT.size
         if payload_bytes != expected:
             sys.exit(f"Header says {payload_bytes} payload bytes but fields imply {expected}")
 
@@ -125,9 +176,12 @@ def main():
         sock.sendall(b"ACK\n")
 
     blk_end = n_blocks * BLOCK.size
+    cal_start = blk_end + 2 * n_samples
+    res_start = cal_start + 2 * CAL_ENTRIES
     blocks = list(BLOCK.iter_unpack(payload[:blk_end]))
-    raw = struct.unpack(f"<{n_samples}H", payload[blk_end:blk_end + 2 * n_samples])
-    cal = struct.unpack(f"<{CAL_ENTRIES}H", payload[blk_end + 2 * n_samples:])
+    raw = struct.unpack(f"<{n_samples}H", payload[blk_end:cal_start])
+    cal = struct.unpack(f"<{CAL_ENTRIES}H", payload[cal_start:res_start])
+    results = list(RESULT.iter_unpack(payload[res_start:]))
     cal_valid = bool(flags & 1)
 
     a, b, worst_us = fit_time(blocks, first_sample, sample_hz)
@@ -137,6 +191,9 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
     (out / f"dump_{stamp}.bin").write_bytes(header + payload)
+    if results:
+        # Written before the sample CSV, so the notebook's watcher finds both together.
+        write_results(out / f"est_{stamp}.csv", results, first_sample, fft_n, a, b)
     csv_path = out / f"dump_{stamp}.csv"
     # Written under a temporary name and then renamed, so the notebook's "Follow new dumps"
     # watcher can never pick up a half-written file.
@@ -150,7 +207,7 @@ def main():
             w.writerow([f"{t_s:.6f}", r, mv])
     tmp_path.replace(csv_path)
 
-    total = HEADER.size + payload_bytes + 4
+    total = len(header) + payload_bytes + 4
     print(f"CRC OK, {total / 1024:.0f} KB in {elapsed:.2f} s ({total / 1024 / elapsed:.0f} KB/s)")
     print(f"samples {n_samples} ({n_samples / sample_hz:.2f} s), configured {sample_hz} Hz, "
           f"fitted {fitted_hz:.2f} Hz, timestamp jitter max {worst_us / 1000:.2f} ms")
@@ -158,6 +215,11 @@ def main():
     if n_samples and cal_valid:
         mvs = [cal[r] for r in raw if r != 0xFFFF]
         print(f"mV min {min(mvs)}  max {max(mvs)}")
+    if results:
+        edges = sum(1 for r in results if r[1] == 0)
+        ffts = [r for r in results if r[1] == 1]
+        print(f"results {len(results)}: {edges} edges, {len(ffts)} FFTs (N={fft_n})"
+              + (f", FFT cost max {max(r[3] for r in ffts)}k cycles" if ffts else ""))
     if args.square and n_samples:
         check_square(raw)
     print(f"saved {csv_path}")

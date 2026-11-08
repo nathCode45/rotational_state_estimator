@@ -530,7 +530,9 @@ class Explorer:
             for name, (tt, yy) in self.tracks.items():
                 j0, j1 = np.searchsorted(tt, [t0, t1])
                 track = fig.data[self._trace[f"track:{name}"]]
-                track.x, track.y = dsp.minmax_decimate(tt[j0:j1], yy[j0:j1], 800)
+                tx, ty = dsp.minmax_decimate(tt[j0:j1], yy[j0:j1], 800)
+                # Plain lists with None for gaps: FigureWidget raises on NumPy arrays that hold NaN
+                track.x, track.y = tx.tolist(), np.where(np.isnan(ty), None, ty).tolist()
 
             if set_axis:
                 self._busy = True

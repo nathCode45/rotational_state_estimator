@@ -12,17 +12,22 @@
 #include "esp_log.h"
 #include "driver/ledc.h"
 #include "adc_ring.h"
+#include "clock_map.h"
+#include "edge_estimator.h"
+#include "fft_task.h"
 
 static const char *TAG = "adc_ring";
 
 #define ADC_UNIT            ADC_UNIT_1
 #define ADC_CHANNEL         ADC_CHANNEL_2   // GPIO2 on ESP32-C6
 #define ADC_ATTEN           ADC_ATTEN_DB_12 // ~0-3.3 V input range
-#define FRAME_SAMPLES       128             // 25.6 ms per DMA frame at 5 kHz
+#define FRAME_SAMPLES       ADC_RING_FRAME_SAMPLES
 #define FRAME_BYTES         (FRAME_SAMPLES * SOC_ADC_DIGI_RESULT_BYTES)
 #define POOL_BYTES          (8 * FRAME_BYTES) // driver-side slack if the reader is delayed
 #define MIN_RING_SAMPLES    1000
 #define TEST_SIGNAL_HZ      10
+// Results ring sizing: the FFT adds ~39 records/s and edges up to ~33/s at 2000 rpm.
+#define RESULTS_PER_SECOND  80
 
 static adc_continuous_handle_t s_adc;
 static SemaphoreHandle_t s_lock;
@@ -39,10 +44,19 @@ static size_t s_blk_cap;
 static size_t s_blk_head;   // next write position
 static size_t s_blk_count;
 
+// Estimator records, kept like the sample ring: the newest s_res_count of them.
+static est_record_t *s_results;
+static size_t s_res_cap;
+static size_t s_res_head;   // next write position
+static size_t s_res_count;
+
 static volatile uint32_t s_overflows;
 static uint32_t s_invalid;
 static bool s_frozen;
 static adc_ring_snapshot_t s_snap;
+
+static edge_est_t s_edges;
+static bool s_paused = true;  // the next recorded batch follows a gap (boot, or a dump)
 
 static uint16_t s_raw_to_mv[1 << SOC_ADC_DIGI_MAX_BITWIDTH];
 static bool s_cal_valid;
@@ -78,29 +92,45 @@ static void build_cal_table(void)
     s_cal_valid = true;
 }
 
+// Sizes the rings from free memory, leaving CONFIG_ADC_RING_HEAP_RESERVE_KB for Wi-Fi and the
+// tasks started after this. Samples, batch timestamps and results all grow with ring length.
 static void alloc_ring(void)
 {
-    size_t want = CONFIG_ADC_RING_SAMPLES;
+    const size_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+    const size_t free_bytes = heap_caps_get_free_size(caps);
+    const size_t reserve = CONFIG_ADC_RING_HEAP_RESERVE_KB * 1024;
+    const size_t bytes_per_frame = FRAME_SAMPLES * sizeof(uint16_t) + sizeof(adc_ring_block_t) +
+                                   FRAME_SAMPLES * RESULTS_PER_SECOND * sizeof(est_record_t) /
+                                       CONFIG_ADC_RING_SAMPLE_HZ + 1;
+    size_t want = free_bytes > reserve ? (free_bytes - reserve) / bytes_per_frame * FRAME_SAMPLES : 0;
+    if (want > CONFIG_ADC_RING_SAMPLES) {
+        want = CONFIG_ADC_RING_SAMPLES;
+    }
+
     while (want >= MIN_RING_SAMPLES) {
         size_t blk_cap = want / FRAME_SAMPLES + 2;
-        s_samples = heap_caps_malloc(want * sizeof(uint16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-        s_blocks = heap_caps_malloc(blk_cap * sizeof(adc_ring_block_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-        if (s_samples && s_blocks) {
+        size_t res_cap = want * RESULTS_PER_SECOND / CONFIG_ADC_RING_SAMPLE_HZ + 16;
+        s_samples = heap_caps_malloc(want * sizeof(uint16_t), caps);
+        s_blocks = heap_caps_malloc(blk_cap * sizeof(adc_ring_block_t), caps);
+        s_results = heap_caps_malloc(res_cap * sizeof(est_record_t), caps);
+        if (s_samples && s_blocks && s_results) {
             s_cap = want;
             s_blk_cap = blk_cap;
-            break;
+            s_res_cap = res_cap;
+            return;
         }
         free(s_samples);
         free(s_blocks);
+        free(s_results);
         s_samples = NULL;
         s_blocks = NULL;
-        want /= 2;
+        s_results = NULL;
+        want = want * 9 / 10;  // free memory may be split into pieces; try a little smaller
         ESP_LOGW(TAG, "ring allocation failed, retrying with %u samples", (unsigned)want);
     }
-    if (!s_samples) {
-        ESP_LOGE(TAG, "could not allocate ring buffer");
-        abort();
-    }
+    ESP_LOGE(TAG, "could not allocate ring buffer (%u B free, %u B reserved)",
+             (unsigned)free_bytes, (unsigned)reserve);
+    abort();
 }
 
 // Appends one frame of samples plus its block record. Caller holds s_lock.
@@ -121,6 +151,18 @@ static void ring_append(const uint16_t *vals, size_t n, int64_t t_us)
     if (s_blk_count < s_blk_cap) {
         s_blk_count++;
     }
+}
+
+// Runs outside s_lock: the estimators take it themselves when they add results.
+static void run_estimators(const uint16_t *vals, size_t n, uint32_t first_idx, int64_t t_us, bool after_gap)
+{
+    clock_map_update(first_idx + n, t_us, after_gap);
+#ifdef CONFIG_EST_ENABLE_EDGES
+    edge_push(&s_edges, vals, n, first_idx, after_gap);
+#endif
+#ifdef CONFIG_EST_ENABLE_FFT
+    fft_task_submit(vals, n, first_idx, after_gap);
+#endif
 }
 
 static void adc_reader_task(void *arg)
@@ -155,10 +197,22 @@ static void adc_reader_task(void *arg)
         }
 
         xSemaphoreTake(s_lock, portMAX_DELAY);
-        if (!s_frozen) {
+        bool frozen = s_frozen;
+        uint32_t first_idx = s_total;  // sample index of vals[0]
+        if (!frozen) {
             ring_append(vals, n, t_us);
         }
         xSemaphoreGive(s_lock);
+
+        if (frozen) {
+            // A dump is being sent. The sample count stops while batches are discarded, so the
+            // estimators skip them too and start fresh afterwards.
+            s_paused = true;
+            continue;
+        }
+        bool after_gap = s_paused;
+        s_paused = false;
+        run_estimators(vals, n, first_idx, t_us, after_gap);
     }
 }
 
@@ -225,10 +279,23 @@ void adc_ring_start(void)
     // Above the default task priorities so frames are timestamped promptly.
     xTaskCreate(adc_reader_task, "adc_reader", 4096, NULL, 10, NULL);
 
-    ESP_LOGI(TAG, "sampling GPIO2 at %d Hz into %u samples (%u KB, %.1f s); free heap %u B",
+    ESP_LOGI(TAG, "sampling GPIO2 at %d Hz into %u samples (%u KB, %.1f s), %u result slots; free heap %u B",
              CONFIG_ADC_RING_SAMPLE_HZ, (unsigned)s_cap, (unsigned)(s_cap * 2 / 1024),
-             (double)s_cap / CONFIG_ADC_RING_SAMPLE_HZ,
+             (double)s_cap / CONFIG_ADC_RING_SAMPLE_HZ, (unsigned)s_res_cap,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+}
+
+void adc_ring_add_result(const est_record_t *r)
+{
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (!s_frozen) {
+        s_results[s_res_head] = *r;
+        s_res_head = (s_res_head + 1) % s_res_cap;
+        if (s_res_count < s_res_cap) {
+            s_res_count++;
+        }
+    }
+    xSemaphoreGive(s_lock);
 }
 
 const adc_ring_snapshot_t *adc_ring_freeze(void)
@@ -258,6 +325,13 @@ const adc_ring_snapshot_t *adc_ring_freeze(void)
         s_snap.blocks[1] = s_blocks;
         s_snap.n_blocks[1] = nblk - b0;
 
+        size_t r_oldest = (s_res_head + s_res_cap - s_res_count) % s_res_cap;
+        size_t r0 = (r_oldest + s_res_count > s_res_cap) ? s_res_cap - r_oldest : s_res_count;
+        s_snap.results[0] = &s_results[r_oldest];
+        s_snap.n_results[0] = r0;
+        s_snap.results[1] = s_results;
+        s_snap.n_results[1] = s_res_count - r0;
+
         s_snap.first_sample = first;
         s_snap.sample_hz = CONFIG_ADC_RING_SAMPLE_HZ;
         s_snap.overflows = s_overflows;
@@ -265,7 +339,8 @@ const adc_ring_snapshot_t *adc_ring_freeze(void)
         s_snap.cal_valid = s_cal_valid;
         s_snap.raw_to_mv = s_raw_to_mv;
         s_snap.frozen_at_us = esp_timer_get_time();
-        ESP_LOGI(TAG, "frozen: %u samples, %u blocks", (unsigned)s_count, (unsigned)nblk);
+        ESP_LOGI(TAG, "frozen: %u samples, %u blocks, %u results",
+                 (unsigned)s_count, (unsigned)nblk, (unsigned)s_res_count);
     }
     xSemaphoreGive(s_lock);
     return &s_snap;
@@ -276,6 +351,7 @@ void adc_ring_reset_and_resume(void)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_count = 0;
     s_blk_count = 0;
+    s_res_count = 0;
     s_frozen = false;
     xSemaphoreGive(s_lock);
     ESP_LOGI(TAG, "ring cleared, recording resumed");
@@ -295,9 +371,12 @@ bool adc_ring_is_frozen(int64_t *frozen_at_us)
 void adc_ring_status(char *buf, size_t len)
 {
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    snprintf(buf, len, "rate_hz=%d samples=%u capacity=%u overflows=%lu invalid=%lu frozen=%d free_heap=%u\n",
+    snprintf(buf, len, "rate_hz=%d samples=%u capacity=%u results=%u/%u overflows=%lu invalid=%lu "
+             "fft_drops=%lu frozen=%d free_heap=%u\n",
              CONFIG_ADC_RING_SAMPLE_HZ, (unsigned)s_count, (unsigned)s_cap,
-             (unsigned long)s_overflows, (unsigned long)s_invalid, s_frozen,
+             (unsigned)s_res_count, (unsigned)s_res_cap,
+             (unsigned long)s_overflows, (unsigned long)s_invalid,
+             (unsigned long)fft_task_dropped(), s_frozen,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     xSemaphoreGive(s_lock);
 }

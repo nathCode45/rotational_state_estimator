@@ -7,6 +7,8 @@
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
 #include "adc_ring.h"
+#include "fft_task.h"
+#include "led_task.h"
 #include "wifi_link.h"
 
 // 1: print ADC1 CH2 readings to the serial monitor (no Wi-Fi link, no ADC ring).
@@ -76,6 +78,10 @@ void app_main(void)
     adc_monitor_loop();
 #else
     // Start recording first so data is captured even before Wi-Fi connects.
+    // The estimator tasks first, so they exist before the ADC sends them batches and their
+    // memory is taken before the rings are sized from what's left.
+    led_task_start();
+    fft_task_start();
     adc_ring_start();
     wifi_link_start();
 #endif

@@ -1,0 +1,135 @@
+#include <string.h>
+#include "sdkconfig.h"
+#include "adc_ring.h"
+#include "clock_map.h"
+#include "est_record.h"
+#include "led_task.h"
+#include "edge_estimator.h"
+
+#define FS_HZ CONFIG_ADC_RING_SAMPLE_HZ
+
+#if FS_HZ != 5000
+#error "The edge filter coefficients are for 5 kHz. Recompute them with scipy.signal.butter(2, 800, fs=<rate>)."
+#endif
+
+// 2nd-order Butterworth low-pass at 800 Hz for fs = 5 kHz: scipy.signal.butter(2, 800, fs=5000).
+// The same filter rse_lab/pulses.py uses, but run forwards only.
+#define LPF_B0 0.14532388f
+#define LPF_B1 0.29064777f
+#define LPF_B2 0.14532388f
+#define LPF_A1 (-0.67102909f)
+#define LPF_A2 0.25232463f
+// How far the filter delays the signal, in samples: scipy.signal.group_delay at low frequency.
+#define LPF_DELAY_SAMPLES 1.29f
+
+#define HYST 0.25f              // re-arm once the signal is this fraction of the swing above mid
+#define MIN_SWING 200.0f        // counts; Wi-Fi interference alone reaches 40-70
+#define MAX_PERIOD_S 0.5f       // longer gaps between edges mean the rotor stopped
+#define RANGE_DECAY (1.0f / FS_HZ)  // hi and lo drift together with a ~1 s time constant
+
+void edge_reset(edge_est_t *e)
+{
+    memset(e, 0, sizeof(*e));
+}
+
+static float lowpass(edge_est_t *e, float x)
+{
+    // Transposed direct form II.
+    float y = LPF_B0 * x + e->z1;
+    e->z1 = LPF_B1 * x - LPF_A1 * y + e->z2;
+    e->z2 = LPF_B2 * x - LPF_A2 * y;
+    return y;
+}
+
+static void start(edge_est_t *e, float x)
+{
+    // Start the filter as if x had been its input forever, so it doesn't ring at startup.
+    e->z1 = (1.0f - LPF_B0) * x;
+    e->z2 = (LPF_B2 - LPF_A2) * x;
+    e->hi = e->lo = e->prev_y = x;
+    e->started = true;
+}
+
+static void track_range(edge_est_t *e, float y)
+{
+    float span = e->hi - e->lo;
+    if (y > e->hi) {
+        e->hi = y;
+    } else {
+        e->hi -= span * RANGE_DECAY;
+    }
+    if (y < e->lo) {
+        e->lo = y;
+    } else {
+        e->lo += span * RANGE_DECAY;
+    }
+}
+
+static void emit_edge(edge_est_t *e, uint32_t idx, float frac)
+{
+    // The filter-delay correction can push frac below 0; move whole samples into idx.
+    while (frac < 0.0f) {
+        frac += 1.0f;
+        idx--;
+    }
+
+    est_record_t r = {
+        .idx = idx,
+        .method = EST_METHOD_EDGE,
+        .frac = frac,
+    };
+    if (e->have_edge) {
+        float period = (float)(int32_t)(idx - e->last_idx) + (frac - e->last_frac);
+        if (period > 0.0f && period <= MAX_PERIOD_S * FS_HZ) {
+            r.freq_hz = FS_HZ / period;
+            r.flags = EST_FLAG_VALID;
+            led_task_on_edge(clock_map_idx_to_us(idx, frac), (uint32_t)(period * (1000000.0f / FS_HZ)));
+        }
+    }
+    e->have_edge = true;
+    e->last_idx = idx;
+    e->last_frac = frac;
+    adc_ring_add_result(&r);
+}
+
+void edge_push(edge_est_t *e, const uint16_t *samples, size_t n, uint32_t first_idx, bool after_gap)
+{
+    if (after_gap) {
+        edge_reset(e);
+    }
+    for (size_t i = 0; i < n; i++) {
+        float x;
+        if (samples[i] == 0xFFFF) {
+            if (!e->started) {
+                continue;
+            }
+            x = e->last_x;  // invalid reading: hold the last good one
+        } else {
+            x = samples[i];
+            e->last_x = x;
+        }
+        if (!e->started) {
+            start(e, x);
+            continue;
+        }
+
+        float y = lowpass(e, x);
+        track_range(e, y);
+        float swing = e->hi - e->lo;
+        float mid = 0.5f * (e->hi + e->lo);
+        if (swing < MIN_SWING) {
+            e->armed = false;  // no usable signal
+        } else {
+            if (!e->armed && y > mid + HYST * swing) {
+                e->armed = true;
+            }
+            if (e->armed && e->prev_y >= mid && y < mid) {
+                // The crossing lies between the previous sample and this one.
+                float frac = (e->prev_y - mid) / (e->prev_y - y);
+                emit_edge(e, first_idx + (uint32_t)i - 1, frac - LPF_DELAY_SAMPLES);
+                e->armed = false;
+            }
+        }
+        e->prev_y = y;
+    }
+}

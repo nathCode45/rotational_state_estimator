@@ -18,7 +18,6 @@
 static const char *TAG = "wifi_link";
 
 #define WIFI_CONNECTED_BIT     BIT0
-#define HELLO_PERIOD_MS        1000
 #define CLIENT_IDLE_TIMEOUT_S  10
 #define FREEZE_TIMEOUT_S       60
 
@@ -84,8 +83,9 @@ static void wifi_connect_blocking(void)
 }
 
 
-// Broadcasts "hello" once a second so the laptop can discover this device's IP.
-static void hello_task(void *arg)
+// Answers a laptop's "rse?" query with "hello" so it can find this device's IP. Sends nothing
+// unless asked, so the radio stays quiet while recording.
+static void discovery_task(void *arg)
 {
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
     if (sock < 0) {
@@ -93,20 +93,31 @@ static void hello_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
-    int yes = 1;
-    setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &yes, sizeof(yes));
-
-    struct sockaddr_in dst = {
+    struct sockaddr_in addr = {
         .sin_family = AF_INET,
         .sin_port = htons(CONFIG_LINK_UDP_PORT),
-        .sin_addr.s_addr = htonl(INADDR_BROADCAST),
+        .sin_addr.s_addr = htonl(INADDR_ANY),
     };
+    if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        ESP_LOGE(TAG, "UDP bind() failed: errno %d", errno);
+        close(sock);
+        vTaskDelete(NULL);
+        return;
+    }
+
+    char rx[16];
     char tx[96];
     while (1) {
+        struct sockaddr_in from;
+        socklen_t from_len = sizeof(from);
+        int n = recvfrom(sock, rx, sizeof(rx), 0, (struct sockaddr *)&from, &from_len);
+        if (n < 4 || memcmp(rx, "rse?", 4) != 0) {
+            continue;
+        }
+        // Reply straight to the asker, not as a broadcast.
         int len = snprintf(tx, sizeof(tx), "hello rse ip=" IPSTR " tcp=%d",
                            IP2STR(&s_ip), CONFIG_LINK_TCP_PORT);
-        sendto(sock, tx, len, 0, (struct sockaddr *)&dst, sizeof(dst));
-        vTaskDelay(pdMS_TO_TICKS(HELLO_PERIOD_MS));
+        sendto(sock, tx, len, 0, (struct sockaddr *)&from, from_len);
     }
 }
 
@@ -127,12 +138,14 @@ static bool send_all(int sock, const void *buf, size_t len, uint32_t *crc)
     return true;
 }
 
-// Dump wire format (little-endian), all covered by the trailing CRC32 (zlib-compatible):
+// Dump wire format, version 2 (little-endian), all covered by the trailing CRC32 (zlib-compatible):
 //   dump_header_t
 //   adc_ring_block_t  x n_blocks
 //   uint16_t raw      x n_samples
-//   uint16_t mV       x 4096     (raw -> mV calibration table)
+//   uint16_t mV       x 4096       (raw -> mV calibration table)
+//   est_record_t      x n_results  (estimator results, oldest first)
 //   uint32_t crc32
+// Version 1 had the same layout without n_results, fft_n and the records.
 typedef struct __attribute__((packed)) {
     char magic[4];          // "RSE1"
     uint16_t version;
@@ -146,6 +159,8 @@ typedef struct __attribute__((packed)) {
     uint32_t flags;         // bit 0: calibration table valid
     int64_t t_us_request;
     uint32_t payload_bytes; // bytes after the header, excluding the CRC
+    uint32_t n_results;     // version 2
+    uint32_t fft_n;         // version 2: FFT window length, so the laptop can find window centres
 } dump_header_t;
 
 #define CAL_TABLE_ENTRIES (1 << SOC_ADC_DIGI_MAX_BITWIDTH)
@@ -155,10 +170,11 @@ static bool send_dump(int sock)
     const adc_ring_snapshot_t *s = adc_ring_freeze();
     uint32_t n_samples = s->n_samples[0] + s->n_samples[1];
     uint32_t n_blocks = s->n_blocks[0] + s->n_blocks[1];
+    uint32_t n_results = s->n_results[0] + s->n_results[1];
 
     dump_header_t hdr = {
         .magic = { 'R', 'S', 'E', '1' },
-        .version = 1,
+        .version = 2,
         .header_bytes = sizeof(dump_header_t),
         .sample_hz = s->sample_hz,
         .first_sample = s->first_sample,
@@ -169,7 +185,9 @@ static bool send_dump(int sock)
         .flags = s->cal_valid ? 1 : 0,
         .t_us_request = s->frozen_at_us,
         .payload_bytes = n_blocks * sizeof(adc_ring_block_t) + n_samples * sizeof(uint16_t) +
-                         CAL_TABLE_ENTRIES * sizeof(uint16_t),
+                         CAL_TABLE_ENTRIES * sizeof(uint16_t) + n_results * sizeof(est_record_t),
+        .n_results = n_results,
+        .fft_n = CONFIG_EST_FFT_N,
     };
 
     int64_t start = esp_timer_get_time();
@@ -182,12 +200,16 @@ static bool send_dump(int sock)
         ok = send_all(sock, s->samples[i], s->n_samples[i] * sizeof(uint16_t), &crc);
     }
     ok = ok && send_all(sock, s->raw_to_mv, CAL_TABLE_ENTRIES * sizeof(uint16_t), &crc);
+    for (int i = 0; i < 2 && ok; i++) {
+        ok = send_all(sock, s->results[i], s->n_results[i] * sizeof(est_record_t), &crc);
+    }
     uint32_t crc_out = crc;
     ok = ok && send_all(sock, &crc_out, sizeof(crc_out), &crc);
 
     if (ok) {
-        ESP_LOGI(TAG, "dump sent: %lu samples, %lu bytes in %lld ms, waiting for ACK",
-                 (unsigned long)n_samples, (unsigned long)(sizeof(hdr) + hdr.payload_bytes + 4),
+        ESP_LOGI(TAG, "dump sent: %lu samples, %lu results, %lu bytes in %lld ms, waiting for ACK",
+                 (unsigned long)n_samples, (unsigned long)n_results,
+                 (unsigned long)(sizeof(hdr) + hdr.payload_bytes + 4),
                  (esp_timer_get_time() - start) / 1000);
     }
     return ok;
@@ -220,7 +242,7 @@ static void handle_client(int sock)
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     char line[32];
-    char reply[160];
+    char reply[256];
     while (recv_line(sock, line, sizeof(line))) {
         if (strcmp(line, "STATUS") == 0) {
             adc_ring_status(reply, sizeof(reply));
@@ -287,6 +309,6 @@ static void tcp_server_task(void *arg)
 void wifi_link_start(void)
 {
     wifi_connect_blocking();
-    xTaskCreate(hello_task, "hello", 3072, NULL, 4, NULL);
+    xTaskCreate(discovery_task, "discovery", 3072, NULL, 4, NULL);
     xTaskCreate(tcp_server_task, "tcp_server", 4096, NULL, 5, NULL);
 }
