@@ -20,7 +20,16 @@ def read_status(reader, sock):
     line = reader.readline()
     if not line:
         raise ConnectionError("connection closed before a status reply")
-    return {k: int(v) for k, v in (f.split("=", 1) for f in line.split())}
+    # Values are ints, except "count/capacity" pairs like results=1616/1616, which become
+    # results and results_capacity.
+    out = {}
+    for k, v in (f.split("=", 1) for f in line.split()):
+        if "/" in v:
+            n, cap = v.split("/", 1)
+            out[k], out[k + "_capacity"] = int(n), int(cap)
+        else:
+            out[k] = int(v)
+    return out
 
 
 def main():
@@ -43,13 +52,19 @@ def main():
             before = read_status(reader, sock)
             time.sleep(POLL_GAP_S)
             after = read_status(reader, sock)
-    except (OSError, ValueError) as e:
+    except OSError as e:
         sys.exit(f"NOT READY: no usable reply from {host}:{tcp_port} ({e}). The device serves one "
                  "client at a time, so also check that no other script is connected.")
+    except ValueError as e:
+        sys.exit(f"NOT READY: the device replied, but the STATUS line didn't parse ({e}). "
+                 "The firmware's status format may have changed.")
 
     capacity, rate_hz = after["capacity"], after["rate_hz"]
     print(f"{rate_hz} Hz, ring {after['samples']}/{capacity} samples (holds the last "
           f"{capacity / rate_hz:.1f} s), overflows {after['overflows']}, invalid {after['invalid']}")
+    if "results" in after:
+        print(f"estimator results {after['results']}/{after['results_capacity']}, "
+              f"fft_drops {after.get('fft_drops', '?')}")
 
     problems = []
     if after["frozen"]:

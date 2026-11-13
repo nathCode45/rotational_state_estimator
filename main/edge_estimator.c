@@ -27,11 +27,18 @@
 #define MAX_PERIOD_S 0.5f       // longer gaps between edges mean the rotor stopped
 #define RANGE_DECAY (1.0f / FS_HZ)  // hi and lo drift together with a ~1 s time constant
 
+// Clears all estimator state so the next sample starts it fresh.
+// Params:  e - estimator state to clear
+// Returns: nothing
 void edge_reset(edge_est_t *e)
 {
     memset(e, 0, sizeof(*e));
 }
 
+// Runs one sample through the 800 Hz Butterworth low-pass.
+// Params:  e - estimator state; its filter memory (z1, z2) is updated
+//          x - raw ADC sample, in counts
+// Returns: the filtered sample, in counts
 static float lowpass(edge_est_t *e, float x)
 {
     // Transposed direct form II.
@@ -41,6 +48,10 @@ static float lowpass(edge_est_t *e, float x)
     return y;
 }
 
+// Initializes the filter, range tracker and previous sample from the first good sample.
+// Params:  e - estimator state to initialize; sets started = true
+//          x - first valid ADC sample, in counts
+// Returns: nothing
 static void start(edge_est_t *e, float x)
 {
     // Start the filter as if x had been its input forever, so it doesn't ring at startup.
@@ -50,6 +61,10 @@ static void start(edge_est_t *e, float x)
     e->started = true;
 }
 
+// Updates the decaying high/low envelope of the filtered signal.
+// Params:  e - estimator state; its hi and lo are updated
+//          y - filtered sample, in counts
+// Returns: nothing
 static void track_range(edge_est_t *e, float y)
 {
     float span = e->hi - e->lo;
@@ -65,6 +80,12 @@ static void track_range(edge_est_t *e, float y)
     }
 }
 
+// Records a falling edge: pushes an est_record_t to the ADC ring and, when a previous
+// edge gives a valid period, computes the frequency and notifies the LED task.
+// Params:  e    - estimator state; its last edge (have_edge, last_idx, last_frac) is updated
+//          idx  - sample index just before the crossing
+//          frac - fractional position of the crossing past idx, in samples (may be negative)
+// Returns: nothing
 static void emit_edge(edge_est_t *e, uint32_t idx, float frac)
 {
     // The filter-delay correction can push frac below 0; move whole samples into idx.
@@ -92,6 +113,13 @@ static void emit_edge(edge_est_t *e, uint32_t idx, float frac)
     adc_ring_add_result(&r);
 }
 
+// Feeds a block of ADC samples through the estimator, emitting a record for each falling edge.
+// Params:  e         - estimator state, carried between calls
+//          samples   - raw ADC samples, in counts; 0xFFFF marks an invalid reading
+//          n         - number of samples in the block
+//          first_idx - sample index of samples[0]
+//          after_gap - true if samples were dropped before this block; resets the estimator
+// Returns: nothing (edges are reported through adc_ring_add_result and led_task_on_edge)
 void edge_push(edge_est_t *e, const uint16_t *samples, size_t n, uint32_t first_idx, bool after_gap)
 {
     if (after_gap) {

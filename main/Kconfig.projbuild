@@ -93,9 +93,46 @@ menu "Estimators"
             1 = after every 128-sample batch (25.6 ms). The FFT also skips an update when
             batches are waiting, so it never falls behind.
 
-    config EST_LED_GPIO
-        int "POV LED GPIO"
+    choice EST_LED_TYPE
+        prompt "POV LED type"
+        default EST_LED_TYPE_GPIO
+        help
+            Which LED led_task flashes. The rest of the firmware is the same either way.
+            The onboard RGB LED is powered from the board's 5 V rail, so it stays dark when
+            the board runs from the battery through the 3V3 pin. Use a plain LED for that.
+
+        config EST_LED_TYPE_RGB
+            bool "Onboard addressable RGB LED (WS2812-type, driven by RMT)"
+        config EST_LED_TYPE_GPIO
+            bool "Plain LED on a GPIO (high = on)"
+    endchoice
+
+    config EST_RGB_LED_GPIO
+        int "RGB LED data GPIO"
+        depends on EST_LED_TYPE_RGB
         range 0 30
-        default 15
+        default 8
+        help
+            GPIO8 on the ESP32-C6-DevKitC-1 and DevKitM-1.
+
+    config EST_RGB_LED_LATENCY_US
+        int "RGB LED switching delay (us)"
+        depends on EST_LED_TYPE_RGB
+        range 0 2000
+        default 150
+        help
+            Time from sending a colour to the LED showing it: about 30 us of data plus the
+            LED's latch time (50-280 us depending on the variant). The LED is switched this
+            much early. If the image sits at a fixed angle away from where it should, adjust this.
+
+    config EST_LED_GPIO
+        int "Plain LED GPIO"
+        depends on EST_LED_TYPE_GPIO
+        range 0 30
+        default 10
+        help
+            The off-board LED on the rotor is on GPIO10.
+            Wire GPIO -> 220-470 ohm resistor -> LED -> GND. Avoid the strapping pins
+            (4, 5, 8, 9, 15), the ADC input (2), USB (12, 13) and the console UART (16, 17).
 
 endmenu

@@ -4,6 +4,7 @@
     ex.view                     # the visible stretch, as a Capture
     ex.filtered                 # the whole capture after the effects panel, as an array
     ex.add_track("name", y)     # draw an array on the time axis
+    Explorer(on_load=fn)        # fn(ex) runs after each capture loads, e.g. to add its tracks
 """
 from __future__ import annotations
 
@@ -15,6 +16,8 @@ import ipywidgets as w
 import numpy as np
 import plotly.graph_objects as go
 import traitlets
+from plotly.basedatatypes import BaseFigure
+from plotly.basewidget import BaseFigureWidget
 from plotly.subplots import make_subplots
 
 from . import dsp
@@ -39,6 +42,39 @@ PLOT_CONFIG = dict(scrollZoom=True, displaylogo=False, responsive=True,
                    modeBarButtonsToRemove=["select2d", "lasso2d", "autoScale2d"])
 
 _active: "Explorer | None" = None
+
+
+def _remove_overlapping_props(input_data, delta_data, prop_path=()):
+    """plotly's BaseFigureWidget helper of the same name, fixed for NumPy arrays.
+
+    When the browser sends a FigureWidget its computed defaults, plotly 7.1 checks `if not value`
+    on each property it recursed into. On a property set from a NumPy array (x, y, z, customdata)
+    that check raises "truth value of an array is ambiguous". Here only dicts and lists are
+    tested for emptiness, and arrays are left in place.
+    """
+    removed = []
+    if isinstance(input_data, dict) and isinstance(delta_data, dict):
+        for p, delta_val in delta_data.items():
+            if p not in input_data or p == "uid":
+                continue
+            if isinstance(delta_val, dict) or BaseFigure._is_dict_list(delta_val):
+                input_val = input_data[p]
+                if isinstance(input_val, (dict, list)):
+                    removed.extend(_remove_overlapping_props(input_val, delta_val, prop_path + (p,)))
+                    if not input_val:
+                        input_data.pop(p)
+                        removed.append(prop_path + (p,))
+            else:
+                input_data.pop(p)
+                removed.append(prop_path + (p,))
+    elif isinstance(input_data, list) and isinstance(delta_data, list):
+        for i, (input_val, delta_val) in enumerate(zip(input_data, delta_data)):
+            if isinstance(input_val, (dict, list)) and (isinstance(delta_val, dict) or BaseFigure._is_dict_list(delta_val)):
+                removed.extend(_remove_overlapping_props(input_val, delta_val, prop_path + (i,)))
+    return removed
+
+
+BaseFigureWidget._remove_overlapping_props = staticmethod(_remove_overlapping_props)
 
 
 def _layout(**extra) -> dict:
@@ -96,9 +132,11 @@ class Explorer:
         follow: load each new dump as soon as rse_dump saves it.
         ppr: pulses per revolution.
         min_swing: smallest swing in counts that counts as a pulse.
+        on_load: function called as on_load(explorer) after each capture loads, from the dropdown
+            or from following. Tracks it adds are drawn once, together with the new capture.
     """
 
-    def __init__(self, which="latest", *, follow=True, ppr=1, min_swing=200.0, data_dir=None):
+    def __init__(self, which="latest", *, follow=True, ppr=1, min_swing=200.0, data_dir=None, on_load=None):
         global _active
         if _active is not None:
             _active.stop()
@@ -117,6 +155,9 @@ class Explorer:
         self._akey = None
         self._busy = False
         self._follow_task = None
+        self._on_load = on_load
+        self._in_hook = False  # while on_load runs, add_track defers drawing to the load
+        self._lanes = None
 
         self._build_widgets()
         self._nudge = _ResizeNudge()
@@ -127,10 +168,29 @@ class Explorer:
         self._known = files[0].name if files else None
         self._fill_files(files)
         try:
-            self._load(load(which, self.data_dir))
+            self._open_first(which, files)
         except FileNotFoundError as exc:
             self.w_status.value = f"<b>{exc}</b>"
         self.w_follow.value = bool(follow)
+
+    def _open_first(self, which, files):
+        """Open `which`. For "latest", skip newer dumps that are too short to show."""
+        if which != "latest":
+            self._load(load(which, self.data_dir))
+            return
+        skipped = []
+        for f in files:
+            cap = load(f, self.data_dir)
+            if cap.n >= MIN_SAMPLES:
+                self._load(cap)
+                break
+            skipped.append(cap.name)
+        else:
+            self.w_status.value = f"<b>No dump in {self.data_dir} has enough samples to show.</b>"
+            return
+        if skipped:
+            self.w_status.value += (f" &nbsp;|&nbsp; <span style='color:{WARNING}'>skipped {len(skipped)} newer empty "
+                                    f"dump(s): {', '.join(skipped)}</span>")
 
     def _ipython_display_(self):
         from IPython.display import display
@@ -155,7 +215,8 @@ class Explorer:
         if len(t) != len(y):
             raise ValueError(f"t has {len(t)} points and y has {len(y)}")
         self.tracks[name] = (t, y)
-        self._rebuild()
+        if not self._in_hook:
+            self._rebuild()
 
     def clear_tracks(self):
         self.tracks.clear()
@@ -254,14 +315,24 @@ class Explorer:
         """List each dump as "name - note" and keep the current capture selected."""
         notes = get_notes(self.data_dir)
         self._busy = True  # setting options selects the first entry, which must not trigger a load
-        self.w_file.options = [(f"{f.stem} - {notes[f.stem]}" if f.stem in notes else f.stem, f.stem) for f in files]
+        def label(f):
+            text = f"{f.stem} - {notes[f.stem]}" if f.stem in notes else f.stem
+            return text + " (empty)" if f.stat().st_size < 200 else text  # a CSV with only its header line
+
+        self.w_file.options = [(label(f), f.stem) for f in files]
         if self.cap is not None and self.cap.name in (f.stem for f in files):
             self.w_file.value = self.cap.name
         self._busy = False
 
     def _load(self, cap: Capture):
         if cap.n < MIN_SAMPLES:
-            self.w_status.value = f"<b>{cap.name} has only {cap.n} samples, too few to show.</b>"
+            msg = f"<b>{cap.name} has only {cap.n} samples, too few to show.</b>"
+            if self.cap is not None:  # keep the dropdown on what is actually drawn
+                self._busy = True
+                self.w_file.value = self.cap.name
+                self._busy = False
+                msg += f" Still showing {self.cap.name}."
+            self.w_status.value = msg
             return
         self.cap = cap
         self._range = (float(cap.t[0]), float(cap.t[-1]))
@@ -275,6 +346,14 @@ class Explorer:
         self._busy = False
         self._apply_effects()
         self._update_status()
+        if self._on_load is not None:
+            self._in_hook = True
+            try:
+                self._on_load(self)
+            except Exception as exc:  # a broken hook must not leave the capture undrawn
+                self.w_status.value += f" &nbsp;|&nbsp; <span style='color:{WARNING}'><b>on_load failed:</b> {exc}</span>"
+            finally:
+                self._in_hook = False
         self._rebuild()
 
     def _on_file(self, change):
@@ -376,7 +455,8 @@ class Explorer:
 
     # ---- the tracks figure ------------------------------------------------------------------
     def _rebuild(self):
-        """Rebuild the tracks figure. Needed only when the set of lanes changes."""
+        """Redraw the tracks figure. A new figure is built only when the set of lanes changes;
+        otherwise the open one gets the new data, which is much faster to switch captures."""
         if self.cap is None:
             return
         lanes = ["wave"]
@@ -385,6 +465,9 @@ class Explorer:
         if self.w_show_rpm.value and len(self._edges.times) >= 2:
             lanes.append("rpm")
         lanes += [f"track:{name}" for name in self.tracks]
+        if lanes == self._lanes and isinstance(self._fig, BaseFigureWidget):
+            self._reuse_figure(lanes)
+            return
         heights = [{"wave": 3.0, "spec": 2.2}.get(lane, 1.1) for lane in lanes]
         row_of = {lane: i + 1 for i, lane in enumerate(lanes)}
         titles = {"wave": "counts", "spec": "Hz", "rpm": "rpm"}
@@ -392,6 +475,7 @@ class Explorer:
         fig = make_subplots(rows=len(lanes), cols=1, shared_xaxes=True, vertical_spacing=0.022, row_heights=heights)
         self._trace = {}
         self._n_lanes = len(lanes)
+        self._lanes = lanes
 
         def add(key, trace, lane):
             fig.add_trace(trace, row=row_of[lane], col=1)
@@ -434,6 +518,17 @@ class Explorer:
         self.w_tracks_box.children = (widget,)
         self._render_analysis()
         self._nudge.tick += 1
+
+    def _reuse_figure(self, lanes):
+        fig = self._fig
+        with fig.batch_update():
+            if "rpm" in lanes:
+                ts, rpm = self._edges.rpm(self.ppr)
+                fig.data[self._trace["rpm"]].x, fig.data[self._trace["rpm"]].y = ts, rpm
+            for i in range(1, len(lanes)):  # undo any y zoom from the previous capture
+                fig.layout[f"yaxis{i + 1}"].autorange = True
+        self._render_view()
+        self._render_analysis()
 
     def _on_xrange(self, layout, new_range):
         if self._busy or new_range is None or self.cap is None:

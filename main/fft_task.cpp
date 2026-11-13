@@ -34,8 +34,8 @@ struct FrameMsg {
     uint16_t s[ADC_RING_FRAME_SAMPLES];
 };
 
-// Keeps the newest N samples and estimates frequency and phase from them.
-// Uses only past samples, so it gives the same results as a causal replay on the laptop.
+// Keeps the newest N samples and estimates frequency and phase from them
+// Uses only past samples
 class FftEstimator {
 public:
     void init()

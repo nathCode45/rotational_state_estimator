@@ -145,8 +145,13 @@ def main():
 
     with socket.create_connection((host, tcp_port), timeout=10) as sock:
         if args.status:
+            # The device replies with one line of name=value pairs; print one per line.
             sock.sendall(b"STATUS\n")
-            print(sock.recv(256).decode().strip())
+            with sock.makefile() as reader:
+                line = reader.readline().strip()
+            for field in line.split():
+                name, _, value = field.partition("=")
+                print(f"  {name:<16} {value}")
             return
 
         t0 = time.perf_counter()

@@ -13,6 +13,7 @@
 #include "soc/soc_caps.h"
 #include "lwip/sockets.h"
 #include "adc_ring.h"
+#include "led_task.h"
 #include "wifi_link.h"
 
 static const char *TAG = "wifi_link";
@@ -242,10 +243,15 @@ static void handle_client(int sock)
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     char line[32];
-    char reply[256];
+    char reply[512];
     while (recv_line(sock, line, sizeof(line))) {
         if (strcmp(line, "STATUS") == 0) {
+            // One line: the ring's counters, then the LED task's, then a newline.
             adc_ring_status(reply, sizeof(reply));
+            size_t n = strcspn(reply, "\n");
+            reply[n++] = ' ';
+            led_task_status(reply + n, sizeof(reply) - n - 1);
+            strcat(reply, "\n");
             uint32_t ignored = 0;
             if (!send_all(sock, reply, strlen(reply), &ignored)) {
                 break;
