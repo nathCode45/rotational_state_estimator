@@ -208,13 +208,16 @@ class Explorer:
         """The whole capture after the effects panel, or the plain signal if no effect is on."""
         return self._filtered if self._filtered is not None else self.cap.x
 
-    def add_track(self, name, y, t=None):
-        """Draw an array on the time axis, in its own lane. Tracks clear when a new capture loads."""
+    def add_track(self, name, y, t=None, lane=None, top=False):
+        """Draw an array on the time axis. Each track gets its own lane unless it names a `lane`;
+        tracks that name the same lane share it, each in its own color. A lane with any `top`
+        track sits directly under the waveform, above the spectrogram and rpm lanes. Tracks
+        clear when a new capture loads."""
         y = np.asarray(y, dtype=float)
         t = self.cap.t if t is None else np.asarray(t, dtype=float)
         if len(t) != len(y):
             raise ValueError(f"t has {len(t)} points and y has {len(y)}")
-        self.tracks[name] = (t, y)
+        self.tracks[name] = (t, y, lane or name, top)
         if not self._in_hook:
             self._rebuild()
 
@@ -459,23 +462,36 @@ class Explorer:
         otherwise the open one gets the new data, which is much faster to switch captures."""
         if self.cap is None:
             return
-        lanes = ["wave"]
+        members = {}  # lane -> names of the tracks drawn in it, in the order they were added
+        top_lanes = set()
+        for name, (_, _, lane, top) in self.tracks.items():
+            members.setdefault(lane, []).append(name)
+            if top:
+                top_lanes.add(lane)
+        lanes = ["wave"] + [f"track:{lane}" for lane in members if lane in top_lanes]
         if self.w_show_spec.value:
             lanes.append("spec")
         if self.w_show_rpm.value and len(self._edges.times) >= 2:
             lanes.append("rpm")
-        lanes += [f"track:{name}" for name in self.tracks]
-        if lanes == self._lanes and isinstance(self._fig, BaseFigureWidget):
+        lanes += [f"track:{lane}" for lane in members if lane not in top_lanes]
+        key = (lanes, list(self.tracks))
+        if key == self._lanes and isinstance(self._fig, BaseFigureWidget):
             self._reuse_figure(lanes)
             return
         heights = [{"wave": 3.0, "spec": 2.2}.get(lane, 1.1) for lane in lanes]
         row_of = {lane: i + 1 for i, lane in enumerate(lanes)}
         titles = {"wave": "counts", "spec": "Hz", "rpm": "rpm"}
+        color_of = {}
+        for lane, names in members.items():
+            for k, name in enumerate(names):
+                color_of[name] = SERIES[k % len(SERIES)]
+            if len(names) > 1:  # a shared lane's title names each track in its color
+                titles[f"track:{lane}"] = "<br>".join(f"<span style='color:{color_of[n]}'>{n}</span>" for n in names)
 
         fig = make_subplots(rows=len(lanes), cols=1, shared_xaxes=True, vertical_spacing=0.022, row_heights=heights)
         self._trace = {}
         self._n_lanes = len(lanes)
-        self._lanes = lanes
+        self._lanes = key
 
         def add(key, trace, lane):
             fig.add_trace(trace, row=row_of[lane], col=1)
@@ -494,9 +510,9 @@ class Explorer:
             ts, rpm = self._edges.rpm(self.ppr)
             add("rpm", go.Scatter(x=ts, y=rpm, mode="lines+markers", line=dict(color=SERIES[0], width=1.25), marker=dict(size=4),
                                   hovertemplate="%{x:.3f} s<br>%{y:.1f} rpm<extra></extra>"), "rpm")
-        for name in self.tracks:
-            add(f"track:{name}", go.Scatter(x=[], y=[], mode="lines", line=dict(color=SERIES[0], width=1.1),
-                                            hovertemplate=f"{name}<br>%{{x:.3f}} s<br>%{{y:.3f}}<extra></extra>"), f"track:{name}")
+        for name, (_, _, lane, _) in self.tracks.items():
+            add(f"track:{name}", go.Scatter(x=[], y=[], mode="lines", line=dict(color=color_of[name], width=1.1),
+                                            hovertemplate=f"{name}<br>%{{x:.3f}} s<br>%{{y:.3f}}<extra></extra>"), f"track:{lane}")
 
         fig.update_layout(_layout(height=int(sum(heights) * 96) + 50, dragmode="zoom", margin=dict(l=66, r=18, t=8, b=34)))
         fig.update_xaxes(_axis(showspikes=True, spikemode="across", spikesnap="cursor", spikethickness=1, spikecolor=AXIS,
@@ -622,7 +638,7 @@ class Explorer:
             if "spec" in self._trace:
                 self._render_spectrogram(i0, i1)
 
-            for name, (tt, yy) in self.tracks.items():
+            for name, (tt, yy, _, _) in self.tracks.items():
                 j0, j1 = np.searchsorted(tt, [t0, t1])
                 track = fig.data[self._trace[f"track:{name}"]]
                 tx, ty = dsp.minmax_decimate(tt[j0:j1], yy[j0:j1], 800)

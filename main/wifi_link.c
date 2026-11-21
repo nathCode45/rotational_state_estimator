@@ -243,7 +243,7 @@ static void handle_client(int sock)
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     char line[32];
-    char reply[512];
+    char reply[768];
     while (recv_line(sock, line, sizeof(line))) {
         if (strcmp(line, "STATUS") == 0) {
             // One line: the ring's counters, then the LED task's, then a newline.

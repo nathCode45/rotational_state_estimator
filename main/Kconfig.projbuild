@@ -69,13 +69,14 @@ menu "Estimators"
         bool "Run the edge estimator"
         default y
         help
-            Finds each falling edge in adc_reader_task and drives the POV LED.
+            Finds each falling edge in adc_reader_task and drives the edge POV LED.
 
     config EST_ENABLE_FFT
         bool "Run the FFT estimator"
         default y
         help
-            Runs an FFT over the newest EST_FFT_N samples in its own task.
+            Runs an FFT over the newest EST_FFT_N samples in its own task and drives the
+            FFT POV LED (EST_FFT_LED_GPIO).
 
     config EST_FFT_N
         int "FFT window length (samples, power of two)"
@@ -92,6 +93,26 @@ menu "Estimators"
         help
             1 = after every 128-sample batch (25.6 ms). The FFT also skips an update when
             batches are waiting, so it never falls behind.
+
+    config EST_FFT_LED_GPIO
+        int "FFT POV LED GPIO"
+        depends on EST_ENABLE_FFT
+        range 0 30
+        default 18
+        help
+            A second plain LED (high = on), flashed from the FFT estimates with the same
+            pattern as the edge LED. Wire it like EST_LED_GPIO and avoid the same pins.
+
+    config EST_FFT_PHI0_DEG
+        int "FFT phase offset phi0 (degrees)"
+        depends on EST_ENABLE_FFT
+        range 0 359
+        default 166
+        help
+            The fundamental's phase at the falling edge. It is subtracted from each FFT phase so
+            that 0 degrees means the edge, as it does for the edge LED. Fit it with
+            lab/rse_lab/causal.py:fit_phi0 on a steady capture (166 came from capture 212346).
+            If the FFT LED's flash sits at a fixed angle away from the edge LED's, refit this.
 
     choice EST_LED_TYPE
         prompt "POV LED type"

@@ -10,7 +10,9 @@
 #include "freertos/task.h"
 #include "sdkconfig.h"
 #include "adc_ring.h"
+#include "clock_map.h"
 #include "est_record.h"
+#include "led_task.h"
 
 namespace {
 
@@ -27,6 +29,7 @@ constexpr int QUEUE_DEPTH = 8;            // 8 batches = 204.8 ms of slack
 static_assert(N >= 64 && (N & (N - 1)) == 0, "CONFIG_EST_FFT_N must be a power of two");
 
 struct FrameMsg {
+    int64_t t_first_us;  // esp_timer time of s[0]; fft_task can't call clock_map itself
     uint32_t first_idx;
     uint16_t n;
     uint8_t after_gap;
@@ -230,6 +233,12 @@ void fft_task(void *)
         uint32_t kcycles = (esp_cpu_get_cycle_count() - c0) / 1000;
         r.kcycles = static_cast<uint16_t>(std::min<uint32_t>(kcycles, 65535));
         adc_ring_add_result(&r);
+
+        // phase_deg is measured at the window's middle sample, so that is the time the LED task
+        // needs. Count from the newest batch's first sample, whose time came with the batch.
+        const float mid_after_batch = static_cast<float>(static_cast<int32_t>(r.idx - m.first_idx)) + 0.5f * (N - 1);
+        const int64_t t_mid_us = m.t_first_us + static_cast<int64_t>(mid_after_batch * (1e6f / FS_HZ));
+        led_task_on_estimate(&r, t_mid_us);
     }
 }
 
@@ -249,6 +258,8 @@ extern "C" void fft_task_submit(const uint16_t *samples, size_t n, uint32_t firs
         return;
     }
     FrameMsg m;
+    // Called from adc_reader_task right after clock_map_update, which is where clock_map may be used.
+    m.t_first_us = clock_map_idx_to_us(first_idx, 0.0f);
     m.first_idx = first_idx;
     m.n = static_cast<uint16_t>(std::min<size_t>(n, ADC_RING_FRAME_SAMPLES));
     m.after_gap = after_gap ? 1 : 0;

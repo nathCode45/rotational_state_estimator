@@ -1,9 +1,9 @@
 #pragma once
 #include <cstdint>
 
-// The POV LED as led_task sees it: on or off. Which LED is used is chosen in menuconfig
+// A POV LED as led_task sees it: on or off. Which LED is used is chosen in menuconfig
 // (Estimators > POV LED type): the onboard addressable RGB LED, or a plain LED on a GPIO.
-// Callers must not call set() from two tasks at once; led_task does this under its lock.
+// Callers must not call set() from two tasks at once; each led_task channel does this under its lock.
 class LedOutput {
 public:
     virtual ~LedOutput() = default;
@@ -25,5 +25,8 @@ public:
     virtual Stats stats() const = 0;
 };
 
-// The LED chosen in menuconfig.
-LedOutput &led_output();
+// The LED the edge channel flashes, chosen in menuconfig (Estimators > POV LED type).
+LedOutput &edge_led();
+
+// The plain LED the FFT channel flashes (Estimators > FFT POV LED GPIO). Only with CONFIG_EST_ENABLE_FFT.
+LedOutput &fft_led();

@@ -80,8 +80,8 @@ static void track_range(edge_est_t *e, float y)
     }
 }
 
-// Records a falling edge: pushes an est_record_t to the ADC ring and, when a previous
-// edge gives a valid period, computes the frequency and notifies the LED task.
+// Records a falling edge: computes the frequency when a previous edge gives a valid period,
+// then hands the same est_record_t to the results ring and to the LED task.
 // Params:  e    - estimator state; its last edge (have_edge, last_idx, last_frac) is updated
 //          idx  - sample index just before the crossing
 //          frac - fractional position of the crossing past idx, in samples (may be negative)
@@ -104,13 +104,14 @@ static void emit_edge(edge_est_t *e, uint32_t idx, float frac)
         if (period > 0.0f && period <= MAX_PERIOD_S * FS_HZ) {
             r.freq_hz = FS_HZ / period;
             r.flags = EST_FLAG_VALID;
-            led_task_on_edge(clock_map_idx_to_us(idx, frac), (uint32_t)(period * (1000000.0f / FS_HZ)));
         }
     }
     e->have_edge = true;
     e->last_idx = idx;
     e->last_frac = frac;
     adc_ring_add_result(&r);
+    // Phase 0 is at the edge itself, so that is the time the LED task needs.
+    led_task_on_estimate(&r, clock_map_idx_to_us(idx, frac));
 }
 
 // Feeds a block of ADC samples through the estimator, emitting a record for each falling edge.
@@ -119,7 +120,7 @@ static void emit_edge(edge_est_t *e, uint32_t idx, float frac)
 //          n         - number of samples in the block
 //          first_idx - sample index of samples[0]
 //          after_gap - true if samples were dropped before this block; resets the estimator
-// Returns: nothing (edges are reported through adc_ring_add_result and led_task_on_edge)
+// Returns: nothing (edges are reported through adc_ring_add_result and led_task_on_estimate)
 void edge_push(edge_est_t *e, const uint16_t *samples, size_t n, uint32_t first_idx, bool after_gap)
 {
     if (after_gap) {

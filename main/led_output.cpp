@@ -157,9 +157,20 @@ RgbLed s_led(CONFIG_EST_RGB_LED_GPIO);
 GpioLed s_led(CONFIG_EST_LED_GPIO);
 #endif
 
+#ifdef CONFIG_EST_ENABLE_FFT
+GpioLed s_fft_led(CONFIG_EST_FFT_LED_GPIO);
+#endif
+
 } // namespace
 
-LedOutput &led_output()
+LedOutput &edge_led()
 {
     return s_led;
 }
+
+#ifdef CONFIG_EST_ENABLE_FFT
+LedOutput &fft_led()
+{
+    return s_fft_led;
+}
+#endif
