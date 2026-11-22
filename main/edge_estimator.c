@@ -23,7 +23,13 @@
 #define LPF_DELAY_SAMPLES 1.29f
 
 #define HYST 0.25f              // re-arm once the signal is this fraction of the swing above mid
-#define MIN_SWING 200.0f        // counts; Wi-Fi interference alone reaches 40-70
+// Smallest tracked swing, in counts, that counts as a signal (Kconfig EST_EDGE_MIN_SWING).
+// Wi-Fi step artifacts reach 40-75 counts; a weak emitter can swing as little as ~150.
+#ifdef CONFIG_EST_EDGE_MIN_SWING
+#define MIN_SWING ((float)CONFIG_EST_EDGE_MIN_SWING)
+#else
+#define MIN_SWING 100.0f
+#endif
 #define MAX_PERIOD_S 0.5f       // longer gaps between edges mean the rotor stopped
 #define RANGE_DECAY (1.0f / FS_HZ)  // hi and lo drift together with a ~1 s time constant
 

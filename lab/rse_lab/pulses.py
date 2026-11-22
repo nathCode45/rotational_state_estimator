@@ -27,11 +27,12 @@ class Edges:
         return self.times[1:], 60.0 / (self.periods * ppr)
 
 
-def find_edges(cap: Capture, *, min_swing=200.0, hysteresis=0.25) -> Edges:
+def find_edges(cap: Capture, *, min_swing=100.0, hysteresis=0.25) -> Edges:
     """Find falling edges using zero-phase filtering and a threshold at mid-swing.
 
     Below ``min_swing`` counts the capture counts as having no pulses. It needs to stay above the
-    size of the Wi-Fi artifacts on the ADC (roughly 40 to 70 counts).
+    size of the Wi-Fi artifacts on the ADC (roughly 40 to 75 counts) but below the weakest real
+    signal (~150 counts with a weak emitter). It matches the firmware's EST_EDGE_MIN_SWING default.
     """
     if cap.n < 32:
         return Edges(np.array([]))

@@ -36,7 +36,7 @@ typedef struct {
     int64_t frozen_at_us;
 } adc_ring_snapshot_t;
 
-// Starts continuous ADC sampling on ADC1 CH2 (GPIO2) into a RAM ring buffer, and feeds each
+// Starts continuous ADC sampling on the ADC1 channel set by CONFIG_ADC_RING_CHANNEL (2 = IR, 5 = general) into a RAM ring buffer, and feeds each
 // batch to the estimators. Start led_task and fft_task first.
 void adc_ring_start(void);
 

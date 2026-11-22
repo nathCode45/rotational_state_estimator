@@ -4,12 +4,14 @@
     ex.view                     # the visible stretch, as a Capture
     ex.filtered                 # the whole capture after the effects panel, as an array
     ex.add_track("name", y)     # draw an array on the time axis
+    ex.add_track("name", y, t, markers=True)  # or one marker per point
     Explorer(on_load=fn)        # fn(ex) runs after each capture loads, e.g. to add its tracks
 """
 from __future__ import annotations
 
 import asyncio
 import pathlib
+from dataclasses import dataclass
 
 import anywidget
 import ipywidgets as w
@@ -42,6 +44,20 @@ PLOT_CONFIG = dict(scrollZoom=True, displaylogo=False, responsive=True,
                    modeBarButtonsToRemove=["select2d", "lasso2d", "autoScale2d"])
 
 _active: "Explorer | None" = None
+
+
+@dataclass
+class _Track:
+    t: np.ndarray
+    y: np.ndarray
+    lane: str
+    top: bool
+    markers: bool = False   # one marker per point instead of a line
+    color: str | None = None
+    dash: str | None = None
+    width: float = 1.1
+    exact: bool = False     # draw every point (NaN = gap) instead of a min/max-decimated line
+    text: np.ndarray | None = None  # hover text per point
 
 
 def _remove_overlapping_props(input_data, delta_data, prop_path=()):
@@ -136,7 +152,7 @@ class Explorer:
             or from following. Tracks it adds are drawn once, together with the new capture.
     """
 
-    def __init__(self, which="latest", *, follow=True, ppr=1, min_swing=200.0, data_dir=None, on_load=None):
+    def __init__(self, which="latest", *, follow=True, ppr=1, min_swing=100.0, data_dir=None, on_load=None):
         global _active
         if _active is not None:
             _active.stop()
@@ -145,7 +161,8 @@ class Explorer:
         self.ppr = ppr
         self.min_swing = float(min_swing)
         self.cap: Capture | None = None
-        self.tracks: dict[str, tuple] = {}
+        self.tracks: dict[str, _Track] = {}
+        self.lane_ranges: dict[str, tuple[float, float]] = {}  # lane -> fixed y range; kept across captures
         self._range = (0.0, 1.0)
         self._edges = None
         self._coarse = None
@@ -208,16 +225,39 @@ class Explorer:
         """The whole capture after the effects panel, or the plain signal if no effect is on."""
         return self._filtered if self._filtered is not None else self.cap.x
 
-    def add_track(self, name, y, t=None, lane=None, top=False):
+    def add_track(self, name, y, t=None, lane=None, top=False, *, markers=False, color=None, dash=None,
+                  width=1.1, exact=False, text=None):
         """Draw an array on the time axis. Each track gets its own lane unless it names a `lane`;
         tracks that name the same lane share it, each in its own color. A lane with any `top`
         track sits directly under the waveform, above the spectrogram and rpm lanes. Tracks
-        clear when a new capture loads."""
+        clear when a new capture loads.
+
+        markers: draw each point as a marker (never decimated) instead of a line.
+        color, dash, width: line or marker style; color defaults to the lane's next series color.
+        exact: draw a line through every point, with NaN as a gap, instead of decimating it.
+            For sparse lines such as one segment per result. t must not decrease.
+        text: hover text, one string per point.
+        """
         y = np.asarray(y, dtype=float)
         t = self.cap.t if t is None else np.asarray(t, dtype=float)
         if len(t) != len(y):
             raise ValueError(f"t has {len(t)} points and y has {len(y)}")
-        self.tracks[name] = (t, y, lane or name, top)
+        if text is not None and len(text) != len(y):
+            raise ValueError(f"text has {len(text)} entries and y has {len(y)}")
+        self.tracks[name] = _Track(t, y, lane or name, top, markers, color, dash, width, exact,
+                                   None if text is None else np.asarray(text, dtype=object))
+        if not self._in_hook:
+            self._rebuild()
+
+    def set_lane_range(self, lane, lo, hi):
+        """Fix a lane's y axis to lo..hi. It can be zoomed in, but not zoomed or panned past lo..hi.
+        `lane` is the name given to add_track (its `lane`, or the track's name). Kept when a new
+        capture loads; pass lo = hi = None to go back to automatic."""
+        if lo is None:
+            self.lane_ranges.pop(lane, None)
+        else:
+            self.lane_ranges[lane] = (float(lo), float(hi))
+        self._lanes = None  # the axis limits are set when the figure is built
         if not self._in_hook:
             self._rebuild()
 
@@ -464,27 +504,34 @@ class Explorer:
             return
         members = {}  # lane -> names of the tracks drawn in it, in the order they were added
         top_lanes = set()
-        for name, (_, _, lane, top) in self.tracks.items():
-            members.setdefault(lane, []).append(name)
-            if top:
-                top_lanes.add(lane)
+        for name, tr in self.tracks.items():
+            members.setdefault(tr.lane, []).append(name)
+            if tr.top:
+                top_lanes.add(tr.lane)
         lanes = ["wave"] + [f"track:{lane}" for lane in members if lane in top_lanes]
         if self.w_show_spec.value:
             lanes.append("spec")
         if self.w_show_rpm.value and len(self._edges.times) >= 2:
             lanes.append("rpm")
         lanes += [f"track:{lane}" for lane in members if lane not in top_lanes]
-        key = (lanes, list(self.tracks))
+        key = (lanes, [(n, tr.markers, tr.color, tr.dash, tr.width) for n, tr in self.tracks.items()])
         if key == self._lanes and isinstance(self._fig, BaseFigureWidget):
             self._reuse_figure(lanes)
             return
-        heights = [{"wave": 3.0, "spec": 2.2}.get(lane, 1.1) for lane in lanes]
+        # A lane shared by several tracks gets more room for its title and its overlapping traces.
+        heights = [{"wave": 3.0, "spec": 2.2}.get(lane, 1.1 + 0.35 * max(0, len(members.get(lane.removeprefix("track:"), [])) - 2))
+                   for lane in lanes]
         row_of = {lane: i + 1 for i, lane in enumerate(lanes)}
         titles = {"wave": "counts", "spec": "Hz", "rpm": "rpm"}
         color_of = {}
         for lane, names in members.items():
-            for k, name in enumerate(names):
-                color_of[name] = SERIES[k % len(SERIES)]
+            k = 0
+            for name in names:
+                if self.tracks[name].color:
+                    color_of[name] = self.tracks[name].color
+                else:
+                    color_of[name] = SERIES[k % len(SERIES)]
+                    k += 1
             if len(names) > 1:  # a shared lane's title names each track in its color
                 titles[f"track:{lane}"] = "<br>".join(f"<span style='color:{color_of[n]}'>{n}</span>" for n in names)
 
@@ -510,9 +557,15 @@ class Explorer:
             ts, rpm = self._edges.rpm(self.ppr)
             add("rpm", go.Scatter(x=ts, y=rpm, mode="lines+markers", line=dict(color=SERIES[0], width=1.25), marker=dict(size=4),
                                   hovertemplate="%{x:.3f} s<br>%{y:.1f} rpm<extra></extra>"), "rpm")
-        for name, (_, _, lane, _) in self.tracks.items():
-            add(f"track:{name}", go.Scatter(x=[], y=[], mode="lines", line=dict(color=color_of[name], width=1.1),
-                                            hovertemplate=f"{name}<br>%{{x:.3f}} s<br>%{{y:.3f}}<extra></extra>"), f"track:{lane}")
+        for name, tr in self.tracks.items():
+            hover = f"{name}<br>%{{x:.4f}} s<br>%{{y:.3f}}" + ("<br>%{text}" if tr.text is not None else "") + "<extra></extra>"
+            if tr.markers:
+                trace = go.Scatter(x=[], y=[], mode="markers", hovertemplate=hover,
+                                   marker=dict(color=color_of[name], size=7, line=dict(width=1, color="white")))
+            else:
+                trace = go.Scatter(x=[], y=[], mode="lines", hovertemplate=hover, connectgaps=False,
+                                   line=dict(color=color_of[name], width=tr.width, dash=tr.dash))
+            add(f"track:{name}", trace, f"track:{tr.lane}")
 
         fig.update_layout(_layout(height=int(sum(heights) * 96) + 50, dragmode="zoom", margin=dict(l=66, r=18, t=8, b=34)))
         fig.update_xaxes(_axis(showspikes=True, spikemode="across", spikesnap="cursor", spikethickness=1, spikecolor=AXIS,
@@ -521,6 +574,10 @@ class Explorer:
         for lane, row in row_of.items():
             fig.update_yaxes(title_text=titles.get(lane, lane.removeprefix("track:")), title_font_size=11, row=row, col=1)
         fig.update_xaxes(title_text="time (s)", title_font_size=11, row=len(lanes), col=1)
+        for lane, row in row_of.items():
+            fixed = self.lane_ranges.get(lane.removeprefix("track:"))
+            if fixed and lane.startswith("track:"):
+                fig.update_yaxes(range=list(fixed), autorange=False, minallowed=fixed[0], maxallowed=fixed[1], row=row, col=1)
 
         # Fill the plain figure first and only then wrap it. A FigureWidget that receives updates
         # before its browser view exists fails to draw.
@@ -542,7 +599,11 @@ class Explorer:
                 ts, rpm = self._edges.rpm(self.ppr)
                 fig.data[self._trace["rpm"]].x, fig.data[self._trace["rpm"]].y = ts, rpm
             for i in range(1, len(lanes)):  # undo any y zoom from the previous capture
-                fig.layout[f"yaxis{i + 1}"].autorange = True
+                fixed = self.lane_ranges.get(lanes[i].removeprefix("track:")) if lanes[i].startswith("track:") else None
+                if fixed:
+                    fig.layout[f"yaxis{i + 1}"].range = list(fixed)
+                else:
+                    fig.layout[f"yaxis{i + 1}"].autorange = True
         self._render_view()
         self._render_analysis()
 
@@ -638,12 +699,19 @@ class Explorer:
             if "spec" in self._trace:
                 self._render_spectrogram(i0, i1)
 
-            for name, (tt, yy, _, _) in self.tracks.items():
-                j0, j1 = np.searchsorted(tt, [t0, t1])
+            for name, tr in self.tracks.items():
+                j0, j1 = np.searchsorted(tr.t, [t0, t1])
                 track = fig.data[self._trace[f"track:{name}"]]
-                tx, ty = dsp.minmax_decimate(tt[j0:j1], yy[j0:j1], 800)
+                if tr.markers or tr.exact:
+                    # One point before and after the view, so a segment crossing the edge still shows.
+                    j0, j1 = max(j0 - 1, 0), min(j1 + 1, len(tr.t))
+                    tx, ty = tr.t[j0:j1], tr.y[j0:j1]
+                else:
+                    tx, ty = dsp.minmax_decimate(tr.t[j0:j1], tr.y[j0:j1], 800)
                 # Plain lists with None for gaps: FigureWidget raises on NumPy arrays that hold NaN
                 track.x, track.y = tx.tolist(), np.where(np.isnan(ty), None, ty).tolist()
+                if tr.text is not None and (tr.markers or tr.exact):
+                    track.text = tr.text[j0:j1].tolist()
 
             if set_axis:
                 self._busy = True

@@ -31,6 +31,24 @@ endmenu
 
 menu "ADC Ring"
 
+    choice ADC_RING_INPUT
+        prompt "Photoresistor input sampled by the ADC ring"
+        default ADC_RING_INPUT_IR
+        help
+            Which sensor the continuous ADC driver samples. On the ESP32-C6, ADC1 channel N
+            is GPIO N.
+
+        config ADC_RING_INPUT_IR
+            bool "IR photoresistor (ADC1 CH2, GPIO2)"
+        config ADC_RING_INPUT_GENERAL
+            bool "General photoresistor (ADC1 CH5, GPIO5)"
+    endchoice
+
+    config ADC_RING_CHANNEL
+        int
+        default 2 if ADC_RING_INPUT_IR
+        default 5 if ADC_RING_INPUT_GENERAL
+
     config ADC_RING_SAMPLE_HZ
         int "Sample rate (Hz)"
         range 611 83333
@@ -70,6 +88,18 @@ menu "Estimators"
         default y
         help
             Finds each falling edge in adc_reader_task and drives the edge POV LED.
+
+    config EST_EDGE_MIN_SWING
+        int "Edge estimator minimum swing (ADC counts)"
+        depends on EST_ENABLE_EDGES
+        range 20 2000
+        default 100
+        help
+            The edge estimator looks for edges only while the tracked peak-to-peak swing of the
+            filtered signal is at least this many counts. Keep it above the Wi-Fi step artifacts
+            (40-75 counts) and below the weakest real swing. A weak IR emitter gave ~150 counts
+            (capture 230909), which the old fixed limit of 200 rejected. Below about 80, slow
+            drift with the rotor stopped starts producing stray edges.
 
     config EST_ENABLE_FFT
         bool "Run the FFT estimator"

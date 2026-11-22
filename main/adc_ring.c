@@ -19,7 +19,8 @@
 static const char *TAG = "adc_ring";
 
 #define ADC_UNIT            ADC_UNIT_1
-#define ADC_CHANNEL         ADC_CHANNEL_2   // GPIO2 on ESP32-C6
+// Set by the ADC_RING_INPUT choice in menuconfig. On the ESP32-C6, ADC1 channel N is GPIO N.
+#define ADC_CHANNEL         ((adc_channel_t)CONFIG_ADC_RING_CHANNEL)
 #define ADC_ATTEN           ADC_ATTEN_DB_12 // ~0-3.3 V input range
 #define FRAME_SAMPLES       ADC_RING_FRAME_SAMPLES
 #define FRAME_BYTES         (FRAME_SAMPLES * SOC_ADC_DIGI_RESULT_BYTES)
@@ -216,7 +217,7 @@ static void adc_reader_task(void *arg)
     }
 }
 
-// Optional 10 Hz square wave for verifying gap-free capture: jumper this pin to GPIO2.
+// Optional 10 Hz square wave for verifying gap-free capture: jumper this pin to the ADC input GPIO.
 static void start_test_signal(int gpio)
 {
     ledc_timer_config_t timer = {
@@ -279,7 +280,8 @@ void adc_ring_start(void)
     // Above the default task priorities so frames are timestamped promptly.
     xTaskCreate(adc_reader_task, "adc_reader", 4096, NULL, 10, NULL);
 
-    ESP_LOGI(TAG, "sampling GPIO2 at %d Hz into %u samples (%u KB, %.1f s), %u result slots; free heap %u B",
+    ESP_LOGI(TAG, "sampling ADC1 CH%d (GPIO%d) at %d Hz into %u samples (%u KB, %.1f s), %u result slots; free heap %u B",
+             CONFIG_ADC_RING_CHANNEL, CONFIG_ADC_RING_CHANNEL,
              CONFIG_ADC_RING_SAMPLE_HZ, (unsigned)s_cap, (unsigned)(s_cap * 2 / 1024),
              (double)s_cap / CONFIG_ADC_RING_SAMPLE_HZ, (unsigned)s_res_cap,
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
